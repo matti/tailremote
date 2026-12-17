@@ -318,28 +318,30 @@ int tailrtc_stun_build_binding_response(const uint8_t tx_id[12],
     return (int)pos;
 }
 
-int tailrtc_stun_handle_packet(const uint8_t *pkt,
-                               size_t pkt_len,
-                               const struct sockaddr *from,
-                               const char *local_ufrag,
-                               const char *local_pwd,
-                               const char *remote_ufrag,
-                               const char *remote_pwd,
-                               const tailrtc_stun_tx_t *expected_txs,
-                               size_t expected_tx_count,
-                               uint8_t *resp_buf,
-                               size_t resp_cap,
-                               int *out_is_binding_request,
-                               int *out_use_candidate,
-                               int *out_is_binding_response,
-                               int *out_matched_tx_idx,
-                               int *out_error_code)
+int tailrtc_stun_handle_packet_ex(const uint8_t *pkt,
+                                  size_t pkt_len,
+                                  const struct sockaddr *from,
+                                  const char *local_ufrag,
+                                  const char *local_pwd,
+                                  const char *remote_ufrag,
+                                  const char *remote_pwd,
+                                  const tailrtc_stun_tx_t *expected_txs,
+                                  size_t expected_tx_count,
+                                  uint8_t *resp_buf,
+                                  size_t resp_cap,
+                                  int *out_is_binding_request,
+                                  int *out_use_candidate,
+                                  int *out_is_binding_response,
+                                  int *out_matched_tx_idx,
+                                  int *out_error_code,
+                                  uint32_t *out_priority)
 {
     if (out_is_binding_request) *out_is_binding_request = 0;
     if (out_use_candidate) *out_use_candidate = 0;
     if (out_is_binding_response) *out_is_binding_response = 0;
     if (out_matched_tx_idx) *out_matched_tx_idx = -1;
     if (out_error_code) *out_error_code = 0;
+    if (out_priority) *out_priority = 0u;
 
     if (!pkt || pkt_len < 20) {
         return -1;
@@ -483,8 +485,9 @@ int tailrtc_stun_handle_packet(const uint8_t *pkt,
     size_t expected_uname_len = ulen + 1u + rulen;
 
     /* Parse attributes: require full USERNAME + valid MESSAGE-INTEGRITY and/or
-     * MESSAGE-INTEGRITY-SHA256; stop accepting USERNAME/USE-CANDIDATE after integrity. */
+     * MESSAGE-INTEGRITY-SHA256; stop accepting USERNAME/USE-CANDIDATE/PRIORITY after integrity. */
     int use_candidate = 0;
+    uint32_t req_priority = 0u;
     int saw_username = 0;
     int saw_mi = 0;
     int mi_valid = 0;
@@ -530,6 +533,8 @@ int tailrtc_stun_handle_packet(const uint8_t *pkt,
         } else if (!saw_mi && !saw_mi256) {
             if (attr_type == STUN_ATTR_USE_CANDIDATE) {
                 use_candidate = 1;
+            } else if (attr_type == STUN_ATTR_PRIORITY && attr_len == 4u) {
+                req_priority = rd_be32(pkt + val_off);
             } else if (attr_type == STUN_ATTR_USERNAME) {
                 if (attr_len != expected_uname_len ||
                     !ct_memeq(pkt + val_off, (const uint8_t *)expected_uname, expected_uname_len)) {
@@ -551,6 +556,7 @@ int tailrtc_stun_handle_packet(const uint8_t *pkt,
 
     if (out_is_binding_request) *out_is_binding_request = 1;
     if (out_use_candidate) *out_use_candidate = use_candidate;
+    if (out_priority) *out_priority = req_priority;
 
     if (!from || !resp_buf || resp_cap == 0) {
         return 0;
@@ -559,6 +565,30 @@ int tailrtc_stun_handle_packet(const uint8_t *pkt,
     int rlen = tailrtc_stun_build_binding_response(
         pkt + 8, from, local_pwd, saw_mi256, resp_buf, resp_cap);
     return (rlen < 0) ? 0 : rlen;
+}
+
+int tailrtc_stun_handle_packet(const uint8_t *pkt,
+                               size_t pkt_len,
+                               const struct sockaddr *from,
+                               const char *local_ufrag,
+                               const char *local_pwd,
+                               const char *remote_ufrag,
+                               const char *remote_pwd,
+                               const tailrtc_stun_tx_t *expected_txs,
+                               size_t expected_tx_count,
+                               uint8_t *resp_buf,
+                               size_t resp_cap,
+                               int *out_is_binding_request,
+                               int *out_use_candidate,
+                               int *out_is_binding_response,
+                               int *out_matched_tx_idx,
+                               int *out_error_code)
+{
+    return tailrtc_stun_handle_packet_ex(
+        pkt, pkt_len, from, local_ufrag, local_pwd, remote_ufrag, remote_pwd,
+        expected_txs, expected_tx_count, resp_buf, resp_cap,
+        out_is_binding_request, out_use_candidate, out_is_binding_response,
+        out_matched_tx_idx, out_error_code, NULL);
 }
 
 int tailrtc_stun_build_binding_request(const char *remote_ufrag,

@@ -531,6 +531,71 @@ int main(void)
     CHECK(tailrtc_sockaddr_eq((const struct sockaddr *)&from_v4_plain,
                               (const struct sockaddr *)&from6) == 0);
 
+    /* 17. tailrtc_stun_handle_packet_ex parses STUN PRIORITY and ignores post-MI PRIORITY */
+    uint32_t req_prio = 0u;
+    CHECK(tailrtc_stun_handle_packet_ex(req, (size_t)req_len, (const struct sockaddr *)&from,
+                                        local_ufrag, local_pwd, peer_ufrag, remote_pwd,
+                                        expected_tx, 1, resp, sizeof(resp),
+                                        &is_req, &use_cand, &is_resp, NULL, NULL, &req_prio) == 64);
+    CHECK(is_req == 1 && use_cand == 0 && req_prio == 0x6E0001FFu);
+
+    /* Build authenticated request with PRIORITY=0x7e7f00ff and USE-CANDIDATE before MI */
+    uint8_t prio_uc_req[256];
+    memset(prio_uc_req, 0, sizeof(prio_uc_req));
+    const char *uname = "locufrag:peerufrg";
+    size_t ulen = strlen(uname);
+    size_t upadded = (ulen + 3u) & ~3u;
+    wr16(prio_uc_req + 0, 0x0001u);
+    wr32(prio_uc_req + 4, 0x2112A442u);
+    memcpy(prio_uc_req + 8, tx_id, 12);
+    size_t p = 20u;
+    wr16(prio_uc_req + p, 0x0006u); /* USERNAME */
+    wr16(prio_uc_req + p + 2u, (uint16_t)ulen);
+    memcpy(prio_uc_req + p + 4u, uname, ulen);
+    p += 4u + upadded;
+    wr16(prio_uc_req + p, 0x0024u); /* PRIORITY */
+    wr16(prio_uc_req + p + 2u, 4u);
+    wr32(prio_uc_req + p + 4u, 0x7E7F00FFu);
+    p += 8u;
+    wr16(prio_uc_req + p, 0x0025u); /* USE-CANDIDATE */
+    wr16(prio_uc_req + p + 2u, 0u);
+    p += 4u;
+    wr16(prio_uc_req + 2, (uint16_t)(p - 20u + 24u));
+    uint8_t mi_uc[20];
+    CHECK(tailrtc_hmac_sha1((const uint8_t *)local_pwd, strlen(local_pwd), prio_uc_req, p, mi_uc) == 0);
+    wr16(prio_uc_req + p, 0x0008u); /* MESSAGE-INTEGRITY */
+    wr16(prio_uc_req + p + 2u, 20u);
+    memcpy(prio_uc_req + p + 4u, mi_uc, 20u);
+    p += 24u;
+    wr16(prio_uc_req + 2, (uint16_t)(p - 20u + 8u));
+    uint32_t fp_uc = tailrtc_crc32(prio_uc_req, p) ^ 0x5354554Eu;
+    wr16(prio_uc_req + p, 0x8028u); /* FINGERPRINT */
+    wr16(prio_uc_req + p + 2u, 4u);
+    wr32(prio_uc_req + p + 4u, fp_uc);
+    p += 8u;
+
+    req_prio = 0u;
+    use_cand = 0;
+    CHECK(tailrtc_stun_handle_packet_ex(prio_uc_req, p, (const struct sockaddr *)&from,
+                                        local_ufrag, local_pwd, peer_ufrag, remote_pwd,
+                                        expected_tx, 1, resp, sizeof(resp),
+                                        &is_req, &use_cand, &is_resp, NULL, NULL, &req_prio) == 64);
+    CHECK(is_req == 1 && use_cand == 1 && req_prio == 0x7E7F00FFu);
+
+    /* Post-MI PRIORITY attribute must be ignored */
+    uint8_t post_mi_prio[256];
+    memcpy(post_mi_prio, req, without_fp);
+    wr16(post_mi_prio + without_fp, 0x0024u);
+    wr16(post_mi_prio + without_fp + 2u, 4u);
+    wr32(post_mi_prio + without_fp + 4u, 0xFFFFFFFFu);
+    wr16(post_mi_prio + 2, (uint16_t)(without_fp - 20u + 8u));
+    req_prio = 0u;
+    CHECK(tailrtc_stun_handle_packet_ex(post_mi_prio, without_fp + 8u, (const struct sockaddr *)&from,
+                                        local_ufrag, local_pwd, peer_ufrag, remote_pwd,
+                                        expected_tx, 1, resp, sizeof(resp),
+                                        &is_req, &use_cand, &is_resp, NULL, NULL, &req_prio) == 64);
+    CHECK(is_req == 1 && req_prio == 0x6E0001FFu);
+
     printf("test_stun: PASS\n");
     return 0;
 }

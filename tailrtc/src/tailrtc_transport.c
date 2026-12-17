@@ -134,6 +134,40 @@ static int set_pending_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer,
     return 0;
 }
 
+static void record_verified_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer, socklen_t peer_len)
+{
+    if (!rtc || !peer || peer_len == 0) {
+        return;
+    }
+    if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
+        !tailrtc_is_tailscale_sockaddr(peer)) {
+        return;
+    }
+    for (size_t i = 0; i < rtc->verified_peer_count; i++) {
+        if (sockaddr_eq_storage(&rtc->verified_peers[i], peer)) {
+            return;
+        }
+    }
+    if (rtc->verified_peer_count < TAILRTC_MAX_CANDIDATES) {
+        rtc->verified_peers[rtc->verified_peer_count] = *peer;
+        rtc->verified_peer_lens[rtc->verified_peer_count] = peer_len;
+        rtc->verified_peer_count++;
+    }
+}
+
+static int is_verified_peer(const tailrtc_t *rtc, const struct sockaddr_storage *peer)
+{
+    if (!rtc || !peer) {
+        return 0;
+    }
+    for (size_t i = 0; i < rtc->verified_peer_count; i++) {
+        if (sockaddr_eq_storage(&rtc->verified_peers[i], peer)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void tailrtc_wake_io_thread(tailrtc_t *rtc)
 {
 #if defined(_WIN32)
@@ -491,13 +525,14 @@ static void *io_thread_main(void *arg)
                 tailrtc_pkt_kind_t kind = tailrtc_demux_packet(rx_buf, (size_t)n);
                 if (kind == TAILRTC_PKT_STUN) {
                     int is_req = 0, use_cand = 0, is_resp = 0, matched_tx_idx = -1, stun_err = 0;
-                    int rlen = tailrtc_stun_handle_packet(
+                    uint32_t req_prio = 0u;
+                    int rlen = tailrtc_stun_handle_packet_ex(
                         rx_buf, (size_t)n, (const struct sockaddr *)&from,
                         rtc->local_ufrag, rtc->local_pwd,
                         rtc->offer.remote_ufrag, rtc->offer.remote_pwd,
                         rtc->stun_txs, rtc->stun_tx_count,
                         stun_resp, sizeof(stun_resp),
-                        &is_req, &use_cand, &is_resp, &matched_tx_idx, &stun_err);
+                        &is_req, &use_cand, &is_resp, &matched_tx_idx, &stun_err, &req_prio);
                     if (rlen > 0) {
                         (void)tailrtc_sendto(rtc->sock, stun_resp, (size_t)rlen, 0,
                                      (const struct sockaddr *)&from, from_len);
@@ -508,6 +543,9 @@ static void *io_thread_main(void *arg)
                             matched_sent_us = rtc->stun_txs[matched_tx_idx].sent_us;
                             memset(&rtc->stun_txs[matched_tx_idx], 0, sizeof(rtc->stun_txs[matched_tx_idx]));
                         }
+                        if (stun_err != 403 && (is_req || is_resp)) {
+                            record_verified_peer(rtc, &from, from_len);
+                        }
                         if (stun_err == 403) {
                             if (rtc->has_remote_addr && sockaddr_eq_storage(&from, &rtc->remote_addr)) {
                                 notify_disconnected_once(rtc);
@@ -517,12 +555,15 @@ static void *io_thread_main(void *arg)
                                 }
                             } else if (rtc->has_pending_remote_addr && sockaddr_eq_storage(&from, &rtc->pending_remote_addr)) {
                                 rtc->has_pending_remote_addr = 0;
+                                rtc->pending_remote_prio = 0u;
                             }
                         } else if (is_req) {
                             if (!rtc->has_remote_addr) {
                                 if (set_active_peer(rtc, &from, from_len) == 0) {
                                     rtc->remote_nominated = use_cand ? 1 : 0;
+                                    rtc->remote_nominated_prio = use_cand ? req_prio : 0u;
                                     rtc->has_pending_remote_addr = 0;
+                                    rtc->pending_remote_prio = 0u;
                                     if (!atomic_load_explicit(&rtc->ice_connected, memory_order_relaxed)) {
                                         rtc->last_consent_ms = tailrtc_now_ms();
                                         atomic_store_explicit(&rtc->ice_connected, 1, memory_order_release);
@@ -531,22 +572,39 @@ static void *io_thread_main(void *arg)
                             } else if (use_cand) {
                                 if (sockaddr_eq_storage(&from, &rtc->remote_addr)) {
                                     rtc->remote_nominated = 1;
+                                    if (req_prio > rtc->remote_nominated_prio) {
+                                        rtc->remote_nominated_prio = req_prio;
+                                    }
                                     rtc->has_pending_remote_addr = 0;
+                                    rtc->pending_remote_prio = 0u;
                                     if (!atomic_load_explicit(&rtc->ice_connected, memory_order_relaxed)) {
                                         rtc->last_consent_ms = tailrtc_now_ms();
                                         atomic_store_explicit(&rtc->ice_connected, 1, memory_order_release);
                                     }
                                 } else if (!atomic_load_explicit(&rtc->ice_connected, memory_order_relaxed) ||
                                            (!rtc->remote_nominated &&
-                                            !atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire))) {
+                                            !atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire) &&
+                                            !rtc->dtls_rx_seen)) {
                                     if (set_active_peer(rtc, &from, from_len) == 0) {
                                         rtc->remote_nominated = 1;
+                                        rtc->remote_nominated_prio = req_prio;
                                         rtc->has_pending_remote_addr = 0;
+                                        rtc->pending_remote_prio = 0u;
                                         rtc->last_consent_ms = tailrtc_now_ms();
                                         atomic_store_explicit(&rtc->ice_connected, 1, memory_order_release);
                                     }
+                                } else if (!atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire)) {
+                                    /* Guard against lower-priority in-flight aggressive-nomination
+                                     * checks stealing remote_addr during the DTLS handshake. */
+                                    if (!rtc->dtls_rx_seen && req_prio > rtc->remote_nominated_prio) {
+                                        if (set_pending_peer(rtc, &from, from_len) == 0) {
+                                            rtc->pending_remote_prio = req_prio;
+                                            send_stun_check_to(rtc, &from, from_len);
+                                        }
+                                    }
                                 } else {
                                     if (set_pending_peer(rtc, &from, from_len) == 0) {
+                                        rtc->pending_remote_prio = req_prio;
                                         send_stun_check_to(rtc, &from, from_len);
                                     }
                                 }
@@ -555,13 +613,21 @@ static void *io_thread_main(void *arg)
                             if (!rtc->has_remote_addr) {
                                 if (set_active_peer(rtc, &from, from_len) == 0) {
                                     rtc->has_pending_remote_addr = 0;
+                                    rtc->pending_remote_prio = 0u;
                                     rtc->last_consent_ms = tailrtc_now_ms();
                                     atomic_store_explicit(&rtc->ice_connected, 1, memory_order_release);
                                 }
                             } else if (rtc->has_pending_remote_addr &&
                                        sockaddr_eq_storage(&from, &rtc->pending_remote_addr)) {
-                                if (set_active_peer(rtc, &from, from_len) == 0) {
+                                if (!atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire) &&
+                                    rtc->dtls_rx_seen) {
                                     rtc->has_pending_remote_addr = 0;
+                                    rtc->pending_remote_prio = 0u;
+                                } else if (set_active_peer(rtc, &from, from_len) == 0) {
+                                    rtc->remote_nominated = 1;
+                                    rtc->remote_nominated_prio = rtc->pending_remote_prio;
+                                    rtc->has_pending_remote_addr = 0;
+                                    rtc->pending_remote_prio = 0u;
                                     rtc->last_consent_ms = tailrtc_now_ms();
                                 }
                             } else if (sockaddr_eq_storage(&from, &rtc->remote_addr)) {
@@ -593,16 +659,37 @@ static void *io_thread_main(void *arg)
                 } else if (kind == TAILRTC_PKT_DTLS) {
                     if (!atomic_load_explicit(&rtc->dtls_failed, memory_order_relaxed) &&
                         atomic_load_explicit(&rtc->ice_connected, memory_order_acquire) &&
-                        rtc->has_remote_addr &&
-                        sockaddr_eq_storage(&from, &rtc->remote_addr)) {
-                        tailrtc_srtp_keys_t keys;
-                        int drc = tailrtc_dtls_feed_packet(rtc->dtls, rx_buf, (size_t)n, &keys);
-                        if (drc == 1) {
-                            on_dtls_completed(rtc, &keys);
-                        } else if (drc == 2) {
-                            drain_dtls_rx(rtc);
-                        } else if (drc < 0) {
-                            notify_disconnected_once(rtc);
+                        rtc->has_remote_addr) {
+                        int dtls_record_pkt = (n >= 13 && (size_t)n <= 2048u &&
+                                               rx_buf[0] >= 20u && rx_buf[0] <= 23u);
+                        if (!sockaddr_eq_storage(&from, &rtc->remote_addr) &&
+                            !atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire) &&
+                            !rtc->dtls_rx_seen &&
+                            dtls_record_pkt &&
+                            is_verified_peer(rtc, &from)) {
+                            if (set_active_peer(rtc, &from, from_len) == 0) {
+                                rtc->remote_nominated = 1;
+                                rtc->has_pending_remote_addr = 0;
+                                rtc->pending_remote_prio = 0u;
+                            }
+                        }
+                        if (sockaddr_eq_storage(&from, &rtc->remote_addr)) {
+                            tailrtc_srtp_keys_t keys;
+                            int drc = tailrtc_dtls_feed_packet(rtc->dtls, rx_buf, (size_t)n, &keys);
+                            if (drc >= 0 && dtls_record_pkt) {
+                                rtc->dtls_rx_seen = 1;
+                                if (!atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire)) {
+                                    rtc->has_pending_remote_addr = 0;
+                                    rtc->pending_remote_prio = 0u;
+                                }
+                            }
+                            if (drc == 1) {
+                                on_dtls_completed(rtc, &keys);
+                            } else if (drc == 2) {
+                                drain_dtls_rx(rtc);
+                            } else if (drc < 0) {
+                                notify_disconnected_once(rtc);
+                            }
                         }
                     }
                 } else if (kind == TAILRTC_PKT_RTCP) {
