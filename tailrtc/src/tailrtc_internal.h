@@ -196,6 +196,24 @@ int tailrtc_stun_handle_packet(const uint8_t *pkt,
                                int *out_matched_tx_idx,
                                int *out_error_code);
 
+int tailrtc_stun_handle_packet_ex(const uint8_t *pkt,
+                                  size_t pkt_len,
+                                  const struct sockaddr *from,
+                                  const char *local_ufrag,
+                                  const char *local_pwd,
+                                  const char *remote_ufrag,
+                                  const char *remote_pwd,
+                                  const tailrtc_stun_tx_t *expected_txs,
+                                  size_t expected_tx_count,
+                                  uint8_t *resp_buf,
+                                  size_t resp_cap,
+                                  int *out_is_binding_request,
+                                  int *out_use_candidate,
+                                  int *out_is_binding_response,
+                                  int *out_matched_tx_idx,
+                                  int *out_error_code,
+                                  uint32_t *out_priority);
+
 int tailrtc_stun_build_binding_request(const char *remote_ufrag,
                                        const char *local_ufrag,
                                        const char *remote_pwd,
@@ -483,9 +501,15 @@ struct tailrtc_s {
     socklen_t remote_addr_len;
     int has_remote_addr;
     int remote_nominated;
+    uint32_t remote_nominated_prio;
     struct sockaddr_storage pending_remote_addr;
     socklen_t pending_remote_addr_len;
     int has_pending_remote_addr;
+    uint32_t pending_remote_prio;
+    int dtls_rx_seen;
+    struct sockaddr_storage verified_peers[TAILRTC_MAX_CANDIDATES];
+    socklen_t verified_peer_lens[TAILRTC_MAX_CANDIDATES];
+    size_t verified_peer_count;
     uint64_t last_consent_ms;
 
     tailrtc_dtls_t *dtls;

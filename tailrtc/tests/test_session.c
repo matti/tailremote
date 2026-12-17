@@ -1161,6 +1161,587 @@ static void run_tailscale_only_rejection_scenario(void)
     tailrtc_sock_close(peer6_sock);
 }
 
+static int build_stun_binding_req_prio(const char *remote_ufrag,
+                                       const char *local_ufrag,
+                                       const char *remote_pwd,
+                                       uint64_t tie_breaker,
+                                       uint32_t priority,
+                                       int use_candidate,
+                                       const uint8_t tx_id[12],
+                                       uint8_t *out_buf,
+                                       size_t out_cap)
+{
+    size_t rlen = strlen(remote_ufrag);
+    size_t llen = strlen(local_ufrag);
+    char uname[520];
+    if (rlen + 1u + llen >= sizeof(uname)) {
+        return -1;
+    }
+    memcpy(uname, remote_ufrag, rlen);
+    uname[rlen] = ':';
+    memcpy(uname + rlen + 1u, local_ufrag, llen);
+    size_t ulen = rlen + 1u + llen;
+    size_t upadded = (ulen + 3u) & ~3u;
+    size_t uc_len = use_candidate ? 4u : 0u;
+    size_t mi_off = 20u + 4u + upadded + 8u + 12u + uc_len;
+    size_t total = mi_off + 24u + 8u;
+    if (total > out_cap) {
+        return -1;
+    }
+
+    memset(out_buf, 0, total);
+    out_buf[0] = 0x00u; out_buf[1] = 0x01u;
+    out_buf[2] = (uint8_t)(((mi_off - 20u + 24u) >> 8) & 0xFFu);
+    out_buf[3] = (uint8_t)((mi_off - 20u + 24u) & 0xFFu);
+    out_buf[4] = 0x21u; out_buf[5] = 0x12u; out_buf[6] = 0xA4u; out_buf[7] = 0x42u;
+    memcpy(out_buf + 8, tx_id, 12);
+
+    size_t pos = 20u;
+    out_buf[pos + 0] = 0x00u; out_buf[pos + 1] = 0x06u;
+    out_buf[pos + 2] = (uint8_t)(ulen >> 8);
+    out_buf[pos + 3] = (uint8_t)(ulen & 0xFFu);
+    memcpy(out_buf + pos + 4, uname, ulen);
+    pos += 4u + upadded;
+
+    out_buf[pos + 0] = 0x00u; out_buf[pos + 1] = 0x24u;
+    out_buf[pos + 2] = 0x00u; out_buf[pos + 3] = 0x04u;
+    out_buf[pos + 4] = (uint8_t)(priority >> 24);
+    out_buf[pos + 5] = (uint8_t)(priority >> 16);
+    out_buf[pos + 6] = (uint8_t)(priority >> 8);
+    out_buf[pos + 7] = (uint8_t)(priority & 0xFFu);
+    pos += 8u;
+
+    out_buf[pos + 0] = 0x80u; out_buf[pos + 1] = 0x29u;
+    out_buf[pos + 2] = 0x00u; out_buf[pos + 3] = 0x08u;
+    for (int i = 0; i < 8; i++) {
+        out_buf[pos + 4 + i] = (uint8_t)((tie_breaker >> ((7 - i) * 8)) & 0xFFu);
+    }
+    pos += 12u;
+
+    if (use_candidate) {
+        out_buf[pos + 0] = 0x00u; out_buf[pos + 1] = 0x25u;
+        out_buf[pos + 2] = 0x00u; out_buf[pos + 3] = 0x00u;
+        pos += 4u;
+    }
+
+    uint8_t mi[20];
+    if (tailrtc_hmac_sha1((const uint8_t *)remote_pwd, strlen(remote_pwd), out_buf, pos, mi) != 0) {
+        return -1;
+    }
+    out_buf[pos + 0] = 0x00u; out_buf[pos + 1] = 0x08u;
+    out_buf[pos + 2] = 0x00u; out_buf[pos + 3] = 20u;
+    memcpy(out_buf + pos + 4, mi, 20u);
+    pos += 24u;
+
+    out_buf[2] = (uint8_t)(((total - 20u) >> 8) & 0xFFu);
+    out_buf[3] = (uint8_t)((total - 20u) & 0xFFu);
+    uint32_t fp = tailrtc_crc32(out_buf, pos) ^ 0x5354554Eu;
+    out_buf[pos + 0] = 0x80u; out_buf[pos + 1] = 0x28u;
+    out_buf[pos + 2] = 0x00u; out_buf[pos + 3] = 0x04u;
+    out_buf[pos + 4] = (uint8_t)(fp >> 24);
+    out_buf[pos + 5] = (uint8_t)(fp >> 16);
+    out_buf[pos + 6] = (uint8_t)(fp >> 8);
+    out_buf[pos + 7] = (uint8_t)(fp & 0xFFu);
+    return (int)total;
+}
+
+static void respond_stun_if_request(tailrtc_sock_t sock,
+                                    const uint8_t *pkt,
+                                    size_t len,
+                                    const char *peer_ufrag,
+                                    const char *peer_pwd,
+                                    const char *srv_ufrag,
+                                    const char *srv_pwd,
+                                    const struct sockaddr *dest,
+                                    socklen_t dest_len)
+{
+    if (len < 20 || tailrtc_demux_packet(pkt, len) != TAILRTC_PKT_STUN ||
+        pkt[0] != 0x00u || pkt[1] != 0x01u) {
+        return;
+    }
+    uint8_t resp[128];
+    int is_req = 0;
+    int rlen = tailrtc_stun_handle_packet(
+        pkt, len, dest, peer_ufrag, peer_pwd, srv_ufrag, srv_pwd,
+        NULL, 0, resp, sizeof(resp), &is_req, NULL, NULL, NULL, NULL);
+    if (rlen > 0 && is_req) {
+        (void)tailrtc_sendto(sock, resp, (size_t)rlen, 0, dest, dest_len);
+    }
+}
+
+static void send_and_verify_idr_h264(tailrtc_t *rtc,
+                                     tailrtc_sock_t peer_sock,
+                                     tailrtc_srtp_t *peer_srtp)
+{
+    uint8_t sps[8] = {0x67, 0x64, 0x00, 0x32, 0xAC, 0xD9, 0x40, 0x50};
+    uint8_t pps[4] = {0x68, 0xEB, 0xEC, 0xB2};
+    uint8_t avcc[4 + 64];
+    avcc[0] = 0; avcc[1] = 0; avcc[2] = 0; avcc[3] = 64;
+    avcc[4] = 0x65;
+    memset(avcc + 5, 0xCD, 63);
+    tailrtc_video_frame_t vf = {0};
+    vf.codec = TAILRTC_CODEC_H264;
+    vf.data = avcc;
+    vf.len = sizeof(avcc);
+    vf.is_avcc = 1;
+    vf.rtp_timestamp_90khz = 90000;
+    vf.is_keyframe = 1;
+    vf.sps = sps;
+    vf.sps_len = sizeof(sps);
+    vf.pps = pps;
+    vf.pps_len = sizeof(pps);
+    CHECK(tailrtc_send_video_frame_ex(rtc, &vf) == 2);
+
+    int rtp_received = 0;
+    uint64_t deadline = tailrtc_now_ms() + 2000ULL;
+    while (tailrtc_now_ms() < deadline && rtp_received < 2) {
+        if (test_poll_read(peer_sock, 10)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                if (tailrtc_demux_packet(rx, (size_t)n) == TAILRTC_PKT_RTP) {
+                    int rlen = (int)n;
+                    CHECK(tailrtc_srtp_unprotect_rtp(peer_srtp, rx, &rlen) == 0);
+                    CHECK(rlen > 12);
+                    rtp_received++;
+                }
+            }
+        }
+    }
+    CHECK(rtp_received == 2);
+}
+
+static void run_aggressive_nomination_ipv6_then_ipv4_scenario(void)
+{
+    session_cb_state_t cb_state;
+    memset(&cb_state, 0, sizeof(cb_state));
+    atomic_init(&cb_state.connected_count, 0);
+    atomic_init(&cb_state.disconnected_count, 0);
+
+    tailrtc_config_t cfg = {0};
+    cfg.user_data = &cb_state;
+    cfg.on_connected = on_connected_cb;
+    cfg.on_disconnected = on_disconnected_cb;
+    cfg.max_bitrate_bps = 10000000u;
+    cfg.mtu = 1200u;
+
+    tailrtc_t *rtc = tailrtc_create(&cfg);
+    CHECK(rtc != NULL);
+    uint16_t server_port = tailrtc_local_port(rtc);
+    CHECK(server_port > 0);
+
+    uint16_t peer4_port = 0, peer6_port = 0;
+    tailrtc_sock_t peer4_sock = make_loopback_udp_sock(&peer4_port);
+    tailrtc_sock_t peer6_sock = make_loopback_udp6_sock(&peer6_port);
+
+    tailrtc_dtls_t *peer_dtls = tailrtc_dtls_create();
+    CHECK(peer_dtls != NULL);
+
+    const char *peer_ufrag = "aggufr64";
+    const char *peer_pwd = "aggpassword1234567890123";
+    char offer_sdp[2048];
+    int olen = snprintf(
+        offer_sdp, sizeof(offer_sdp),
+        "v=0\r\n"
+        "o=- 5001 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "a=group:BUNDLE 0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "a=candidate:1 1 udp 2122260223 ::1 %u typ host generation 0\r\n"
+        "a=candidate:2 1 udp 2122259967 127.0.0.1 %u typ host generation 0\r\n"
+        "a=ice-ufrag:%s\r\n"
+        "a=ice-pwd:%s\r\n"
+        "a=fingerprint:sha-256 %s\r\n"
+        "a=setup:active\r\n"
+        "a=mid:0\r\n"
+        "a=recvonly\r\n"
+        "a=rtcp-mux\r\n"
+        "a=rtpmap:104 H264/90000\r\n"
+        "a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n",
+        (unsigned)peer6_port, (unsigned)peer4_port, peer_ufrag, peer_pwd, tailrtc_dtls_fingerprint(peer_dtls));
+    CHECK(olen > 0 && (size_t)olen < sizeof(offer_sdp));
+
+    const char *host_ips[] = {"127.0.0.1", "::1"};
+    char answer_sdp[4096];
+    CHECK(tailrtc_handle_offer(rtc, offer_sdp, host_ips, 2, answer_sdp, sizeof(answer_sdp)) == 0);
+
+    char srv_ufrag[64], srv_pwd[128], srv_fp[128];
+    CHECK(parse_answer_field(answer_sdp, "a=ice-ufrag:", srv_ufrag, sizeof(srv_ufrag)) == 0);
+    CHECK(parse_answer_field(answer_sdp, "a=ice-pwd:", srv_pwd, sizeof(srv_pwd)) == 0);
+    CHECK(parse_answer_field(answer_sdp, "a=fingerprint:sha-256 ", srv_fp, sizeof(srv_fp)) == 0);
+
+    struct sockaddr_in srv4 = {0};
+    srv4.sin_family = AF_INET;
+    srv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    srv4.sin_port = htons(server_port);
+
+    peer_udp6_ctx_t pctx6 = {0};
+    pctx6.sock = peer6_sock;
+    pctx6.server_addr.sin6_family = AF_INET6;
+    pctx6.server_addr.sin6_addr = in6addr_loopback;
+    pctx6.server_addr.sin6_port = htons(server_port);
+    CHECK(tailrtc_dtls_start(peer_dtls, 0, srv_fp, peer_dtls6_send, &pctx6) == 0);
+
+    const uint8_t tx6[12] = {0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C};
+    const uint8_t tx4[12] = {0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C};
+    uint8_t req6[256], req4[256];
+    int len6 = build_stun_binding_req_prio(srv_ufrag, peer_ufrag, srv_pwd, 11ULL, 0x7E7F00FFu, 1, tx6, req6, sizeof(req6));
+    int len4 = build_stun_binding_req_prio(srv_ufrag, peer_ufrag, srv_pwd, 11ULL, 0x7E7E00FFu, 1, tx4, req4, sizeof(req4));
+    CHECK(len6 > 20 && len4 > 20);
+
+    /* Peer sends higher-priority IPv6 USE-CANDIDATE first, receives response, starts DTLS on IPv6 */
+    CHECK(tailrtc_sendto(peer6_sock, req6, (size_t)len6, 0,
+                         (const struct sockaddr *)&pctx6.server_addr, sizeof(pctx6.server_addr)) == len6);
+
+    tailrtc_srtp_keys_t peer_keys = {0};
+    int saw_v6_resp = 0;
+    uint64_t deadline = tailrtc_now_ms() + 3000ULL;
+    while (tailrtc_now_ms() < deadline && !saw_v6_resp) {
+        if (test_poll_read(peer6_sock, 10)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer6_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                if (tailrtc_demux_packet(rx, (size_t)n) == TAILRTC_PKT_STUN && n >= 20 && rx[0] == 0x01u) {
+                    saw_v6_resp = 1;
+                }
+            }
+        }
+    }
+    CHECK(saw_v6_resp == 1);
+
+    CHECK(tailrtc_dtls_tick(peer_dtls, &peer_keys) >= 0);
+
+    /* In-flight lower-priority IPv4 USE-CANDIDATE arrives second; peer4_sock still answers STUN checks */
+    CHECK(tailrtc_sendto(peer4_sock, req4, (size_t)len4, 0,
+                         (const struct sockaddr *)&srv4, sizeof(srv4)) == len4);
+
+    int peer_dtls_done = 0;
+    deadline = tailrtc_now_ms() + 5000ULL;
+    while (tailrtc_now_ms() < deadline &&
+           !(peer_dtls_done && atomic_load(&cb_state.connected_count) == 1)) {
+        if (test_poll_read(peer4_sock, 5)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer4_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                tailrtc_pkt_kind_t k = tailrtc_demux_packet(rx, (size_t)n);
+                CHECK(k != TAILRTC_PKT_DTLS);
+                if (k == TAILRTC_PKT_STUN) {
+                    respond_stun_if_request(peer4_sock, rx, (size_t)n, peer_ufrag, peer_pwd,
+                                            srv_ufrag, srv_pwd, (const struct sockaddr *)&srv4, sizeof(srv4));
+                }
+            }
+        }
+        if (test_poll_read(peer6_sock, 5)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer6_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                tailrtc_pkt_kind_t k = tailrtc_demux_packet(rx, (size_t)n);
+                if (k == TAILRTC_PKT_STUN) {
+                    respond_stun_if_request(peer6_sock, rx, (size_t)n, peer_ufrag, peer_pwd,
+                                            srv_ufrag, srv_pwd, (const struct sockaddr *)&pctx6.server_addr,
+                                            sizeof(pctx6.server_addr));
+                } else if (k == TAILRTC_PKT_DTLS && !peer_dtls_done) {
+                    int r = tailrtc_dtls_feed_packet(peer_dtls, rx, (size_t)n, &peer_keys);
+                    CHECK(r >= 0);
+                    if (r == 1) peer_dtls_done = 1;
+                }
+            }
+        }
+        if (!peer_dtls_done) {
+            int r = tailrtc_dtls_tick(peer_dtls, &peer_keys);
+            CHECK(r >= 0);
+            if (r == 1) peer_dtls_done = 1;
+        }
+    }
+    CHECK(peer_dtls_done == 1);
+    CHECK(atomic_load(&cb_state.connected_count) == 1);
+
+    tailrtc_srtp_t *peer_srtp = tailrtc_srtp_create(&peer_keys);
+    CHECK(peer_srtp != NULL);
+    send_and_verify_idr_h264(rtc, peer6_sock, peer_srtp);
+
+    tailrtc_destroy(rtc);
+    tailrtc_srtp_destroy(peer_srtp);
+    tailrtc_dtls_destroy(peer_dtls);
+    tailrtc_sock_close(peer4_sock);
+    tailrtc_sock_close(peer6_sock);
+}
+
+static void run_aggressive_nomination_dtls_locks_verified_peer_scenario(void)
+{
+    session_cb_state_t cb_state;
+    memset(&cb_state, 0, sizeof(cb_state));
+    atomic_init(&cb_state.connected_count, 0);
+    atomic_init(&cb_state.disconnected_count, 0);
+
+    tailrtc_config_t cfg = {0};
+    cfg.user_data = &cb_state;
+    cfg.on_connected = on_connected_cb;
+    cfg.on_disconnected = on_disconnected_cb;
+    cfg.max_bitrate_bps = 10000000u;
+    cfg.mtu = 1200u;
+
+    tailrtc_t *rtc = tailrtc_create(&cfg);
+    CHECK(rtc != NULL);
+    uint16_t server_port = tailrtc_local_port(rtc);
+    CHECK(server_port > 0);
+
+    uint16_t peer4_port = 0, peer6_port = 0, rogue_port = 0;
+    tailrtc_sock_t peer4_sock = make_loopback_udp_sock(&peer4_port);
+    tailrtc_sock_t peer6_sock = make_loopback_udp6_sock(&peer6_port);
+    tailrtc_sock_t rogue_sock = make_loopback_udp_sock(&rogue_port);
+
+    tailrtc_dtls_t *peer_dtls = tailrtc_dtls_create();
+    CHECK(peer_dtls != NULL);
+
+    const char *peer_ufrag = "revufr64";
+    const char *peer_pwd = "revpassword1234567890123";
+    char offer_sdp[2048];
+    int olen = snprintf(
+        offer_sdp, sizeof(offer_sdp),
+        "v=0\r\n"
+        "o=- 5002 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "a=group:BUNDLE 0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "a=candidate:1 1 udp 2122260223 127.0.0.1 %u typ host generation 0\r\n"
+        "a=candidate:2 1 udp 2122259967 ::1 %u typ host generation 0\r\n"
+        "a=ice-ufrag:%s\r\n"
+        "a=ice-pwd:%s\r\n"
+        "a=fingerprint:sha-256 %s\r\n"
+        "a=setup:active\r\n"
+        "a=mid:0\r\n"
+        "a=recvonly\r\n"
+        "a=rtcp-mux\r\n"
+        "a=rtpmap:104 H264/90000\r\n"
+        "a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n",
+        (unsigned)peer4_port, (unsigned)peer6_port, peer_ufrag, peer_pwd, tailrtc_dtls_fingerprint(peer_dtls));
+    CHECK(olen > 0 && (size_t)olen < sizeof(offer_sdp));
+
+    const char *host_ips[] = {"127.0.0.1", "::1"};
+    char answer_sdp[4096];
+    CHECK(tailrtc_handle_offer(rtc, offer_sdp, host_ips, 2, answer_sdp, sizeof(answer_sdp)) == 0);
+
+    char srv_ufrag[64], srv_pwd[128], srv_fp[128];
+    CHECK(parse_answer_field(answer_sdp, "a=ice-ufrag:", srv_ufrag, sizeof(srv_ufrag)) == 0);
+    CHECK(parse_answer_field(answer_sdp, "a=ice-pwd:", srv_pwd, sizeof(srv_pwd)) == 0);
+    CHECK(parse_answer_field(answer_sdp, "a=fingerprint:sha-256 ", srv_fp, sizeof(srv_fp)) == 0);
+
+    peer_udp_ctx_t pctx4 = {0};
+    pctx4.sock = peer4_sock;
+    pctx4.server_addr.sin_family = AF_INET;
+    pctx4.server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    pctx4.server_addr.sin_port = htons(server_port);
+    CHECK(tailrtc_dtls_start(peer_dtls, 0, srv_fp, peer_dtls_send, &pctx4) == 0);
+
+    struct sockaddr_in6 srv6 = {0};
+    srv6.sin6_family = AF_INET6;
+    srv6.sin6_addr = in6addr_loopback;
+    srv6.sin6_port = htons(server_port);
+
+    const uint8_t tx4[12] = {0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C};
+    const uint8_t tx6[12] = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C};
+    uint8_t req4[256], req6[256];
+    int len4 = build_stun_binding_req_prio(srv_ufrag, peer_ufrag, srv_pwd, 22ULL, 0x7E7E00FFu, 1, tx4, req4, sizeof(req4));
+    int len6 = build_stun_binding_req_prio(srv_ufrag, peer_ufrag, srv_pwd, 22ULL, 0x7E7F00FFu, 1, tx6, req6, sizeof(req6));
+    CHECK(len4 > 20 && len6 > 20);
+
+    /* Low-prio IPv4 USE-CANDIDATE arrives first, then high-prio IPv6 USE-CANDIDATE promotes remote_addr to IPv6 */
+    CHECK(tailrtc_sendto(peer4_sock, req4, (size_t)len4, 0,
+                         (const struct sockaddr *)&pctx4.server_addr, sizeof(pctx4.server_addr)) == len4);
+    uint64_t wait_dl = tailrtc_now_ms() + 3000ULL;
+    while (tailrtc_now_ms() < wait_dl) {
+        tailrtc_stats_t st;
+        tailrtc_get_stats(rtc, &st);
+        if (st.ice_connected) break;
+        test_usleep(5000);
+    }
+    CHECK(tailrtc_sendto(peer6_sock, req6, (size_t)len6, 0,
+                         (const struct sockaddr *)&srv6, sizeof(srv6)) == len6);
+
+    int answered_v6_probe = 0;
+    wait_dl = tailrtc_now_ms() + 2000ULL;
+    while (tailrtc_now_ms() < wait_dl && !answered_v6_probe) {
+        if (test_poll_read(peer6_sock, 10)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer6_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                if (tailrtc_demux_packet(rx, (size_t)n) == TAILRTC_PKT_STUN && rx[0] == 0x00u && rx[1] == 0x01u) {
+                    respond_stun_if_request(peer6_sock, rx, (size_t)n, peer_ufrag, peer_pwd,
+                                            srv_ufrag, srv_pwd, (const struct sockaddr *)&srv6, sizeof(srv6));
+                    answered_v6_probe = 1;
+                }
+            }
+        }
+    }
+    CHECK(answered_v6_probe == 1);
+    test_usleep(50000);
+
+    /* Unverified rogue socket sending DTLS must NOT hijack remote_addr */
+    uint8_t bogus_dtls[24] = {0x16u, 0xFEu, 0xFDu, 0x00u};
+    (void)tailrtc_sendto(rogue_sock, bogus_dtls, sizeof(bogus_dtls), 0,
+                         (const struct sockaddr *)&pctx4.server_addr, sizeof(pctx4.server_addr));
+    test_usleep(20000);
+
+    /* Now verified peer4_sock initiates DTLS; TailRTC switches remote_addr to peer4 and completes */
+    tailrtc_srtp_keys_t peer_keys = {0};
+    CHECK(tailrtc_dtls_tick(peer_dtls, &peer_keys) >= 0);
+
+    int peer_dtls_done = 0;
+    uint64_t deadline = tailrtc_now_ms() + 5000ULL;
+    while (tailrtc_now_ms() < deadline &&
+           !(peer_dtls_done && atomic_load(&cb_state.connected_count) == 1)) {
+        if (test_poll_read(peer4_sock, 10)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer4_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                if (tailrtc_demux_packet(rx, (size_t)n) == TAILRTC_PKT_DTLS && !peer_dtls_done) {
+                    int r = tailrtc_dtls_feed_packet(peer_dtls, rx, (size_t)n, &peer_keys);
+                    CHECK(r >= 0);
+                    if (r == 1) peer_dtls_done = 1;
+                }
+            }
+        }
+        if (!peer_dtls_done) {
+            int r = tailrtc_dtls_tick(peer_dtls, &peer_keys);
+            CHECK(r >= 0);
+            if (r == 1) peer_dtls_done = 1;
+        }
+    }
+    CHECK(peer_dtls_done == 1);
+    CHECK(atomic_load(&cb_state.connected_count) == 1);
+
+    tailrtc_srtp_t *peer_srtp = tailrtc_srtp_create(&peer_keys);
+    CHECK(peer_srtp != NULL);
+    send_and_verify_idr_h264(rtc, peer4_sock, peer_srtp);
+
+    tailrtc_destroy(rtc);
+    tailrtc_srtp_destroy(peer_srtp);
+    tailrtc_dtls_destroy(peer_dtls);
+    tailrtc_sock_close(peer4_sock);
+    tailrtc_sock_close(peer6_sock);
+    tailrtc_sock_close(rogue_sock);
+}
+
+static void run_post_dtls_ice_migration_scenario(void)
+{
+    session_cb_state_t cb_state;
+    memset(&cb_state, 0, sizeof(cb_state));
+    atomic_init(&cb_state.connected_count, 0);
+    atomic_init(&cb_state.disconnected_count, 0);
+
+    tailrtc_config_t cfg = {0};
+    cfg.user_data = &cb_state;
+    cfg.on_connected = on_connected_cb;
+    cfg.on_disconnected = on_disconnected_cb;
+    cfg.max_bitrate_bps = 10000000u;
+    cfg.mtu = 1200u;
+
+    tailrtc_t *rtc = tailrtc_create(&cfg);
+    CHECK(rtc != NULL);
+    uint16_t server_port = tailrtc_local_port(rtc);
+    CHECK(server_port > 0);
+
+    uint16_t peer4_port = 0, peer6_port = 0;
+    tailrtc_sock_t peer4_sock = make_loopback_udp_sock(&peer4_port);
+    tailrtc_sock_t peer6_sock = make_loopback_udp6_sock(&peer6_port);
+
+    tailrtc_dtls_t *peer_dtls = tailrtc_dtls_create();
+    CHECK(peer_dtls != NULL);
+
+    const char *peer_ufrag = "migufr64";
+    const char *peer_pwd = "migpassword1234567890123";
+    char offer_sdp[2048];
+    int olen = snprintf(
+        offer_sdp, sizeof(offer_sdp),
+        "v=0\r\n"
+        "o=- 5003 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "a=group:BUNDLE 0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "a=candidate:1 1 udp 2122260223 127.0.0.1 %u typ host generation 0\r\n"
+        "a=candidate:2 1 udp 2122259967 ::1 %u typ host generation 0\r\n"
+        "a=ice-ufrag:%s\r\n"
+        "a=ice-pwd:%s\r\n"
+        "a=fingerprint:sha-256 %s\r\n"
+        "a=setup:active\r\n"
+        "a=mid:0\r\n"
+        "a=recvonly\r\n"
+        "a=rtcp-mux\r\n"
+        "a=rtpmap:104 H264/90000\r\n"
+        "a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n",
+        (unsigned)peer4_port, (unsigned)peer6_port, peer_ufrag, peer_pwd, tailrtc_dtls_fingerprint(peer_dtls));
+    CHECK(olen > 0 && (size_t)olen < sizeof(offer_sdp));
+
+    const char *host_ips[] = {"127.0.0.1", "::1"};
+    char answer_sdp[4096];
+    CHECK(tailrtc_handle_offer(rtc, offer_sdp, host_ips, 2, answer_sdp, sizeof(answer_sdp)) == 0);
+
+    char srv_ufrag[64], srv_pwd[128], srv_fp[128];
+    CHECK(parse_answer_field(answer_sdp, "a=ice-ufrag:", srv_ufrag, sizeof(srv_ufrag)) == 0);
+    CHECK(parse_answer_field(answer_sdp, "a=ice-pwd:", srv_pwd, sizeof(srv_pwd)) == 0);
+    CHECK(parse_answer_field(answer_sdp, "a=fingerprint:sha-256 ", srv_fp, sizeof(srv_fp)) == 0);
+
+    peer_udp_ctx_t pctx4 = {0};
+    const uint8_t tx4[12] = {0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C};
+    tailrtc_srtp_keys_t peer_keys = {0};
+    establish_peer_ice_dtls(rtc, &cb_state, peer_dtls, &pctx4, peer4_sock, server_port,
+                            srv_ufrag, srv_pwd, srv_fp, peer_ufrag, 33ULL, tx4, &peer_keys);
+
+    /* Post-DTLS migration to peer6_sock via authenticated USE-CANDIDATE + return-routability check */
+    struct sockaddr_in6 srv6 = {0};
+    srv6.sin6_family = AF_INET6;
+    srv6.sin6_addr = in6addr_loopback;
+    srv6.sin6_port = htons(server_port);
+    const uint8_t tx6[12] = {0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C};
+    uint8_t req6[256];
+    int len6 = build_stun_binding_req_prio(srv_ufrag, peer_ufrag, srv_pwd, 33ULL, 0x7E7F00FFu, 1, tx6, req6, sizeof(req6));
+    CHECK(len6 > 20);
+    CHECK(tailrtc_sendto(peer6_sock, req6, (size_t)len6, 0,
+                         (const struct sockaddr *)&srv6, sizeof(srv6)) == len6);
+
+    int migrated_probe_answered = 0;
+    uint64_t deadline = tailrtc_now_ms() + 2000ULL;
+    while (tailrtc_now_ms() < deadline && !migrated_probe_answered) {
+        if (test_poll_read(peer6_sock, 10)) {
+            uint8_t rx[2048];
+            for (;;) {
+                ssize_t n = tailrtc_recvfrom(peer6_sock, rx, sizeof(rx), 0, NULL, NULL);
+                if (n <= 0) break;
+                if (tailrtc_demux_packet(rx, (size_t)n) == TAILRTC_PKT_STUN && rx[0] == 0x00u && rx[1] == 0x01u) {
+                    respond_stun_if_request(peer6_sock, rx, (size_t)n, peer_ufrag, peer_pwd,
+                                            srv_ufrag, srv_pwd, (const struct sockaddr *)&srv6, sizeof(srv6));
+                    migrated_probe_answered = 1;
+                }
+            }
+        }
+    }
+    CHECK(migrated_probe_answered == 1);
+    test_usleep(50000);
+
+    tailrtc_srtp_t *peer_srtp = tailrtc_srtp_create(&peer_keys);
+    CHECK(peer_srtp != NULL);
+    send_and_verify_idr_h264(rtc, peer6_sock, peer_srtp);
+
+    tailrtc_destroy(rtc);
+    tailrtc_srtp_destroy(peer_srtp);
+    tailrtc_dtls_destroy(peer_dtls);
+    tailrtc_sock_close(peer4_sock);
+    tailrtc_sock_close(peer6_sock);
+}
+
 int main(void)
 {
 #if defined(_WIN32)
@@ -1183,6 +1764,15 @@ int main(void)
 
     /* Scenario 5: Tailscale-only enforcement rejects non-Tailscale candidates & packets */
     run_tailscale_only_rejection_scenario();
+
+    /* Scenario 6: Aggressive nomination IPv6-then-IPv4 race keeps DTLS on IPv6 */
+    run_aggressive_nomination_ipv6_then_ipv4_scenario();
+
+    /* Scenario 7: Verified peer initiating DTLS locks remote_addr while rogue DTLS is dropped */
+    run_aggressive_nomination_dtls_locks_verified_peer_scenario();
+
+    /* Scenario 8: Post-DTLS ICE migration switches remote_addr after return-routability check */
+    run_post_dtls_ice_migration_scenario();
 
     printf("test_session: PASS\n");
     return 0;
